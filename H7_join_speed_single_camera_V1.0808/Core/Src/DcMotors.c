@@ -1,6 +1,6 @@
 /*
- * DcMotors.c - Simplified: Only M1 and M2 (Distal) + Power-on Zero Record + Joystick Button Return to Zero
- *              + 全位置控制（弯曲按摇杆距离比例映射）
+ * DcMotors.c - Final Version: Position Control + 135° Bending Limit 
+ *              + 0.3s Confirm + Synchronized M1/M2 Move + Power-on Zero Record
  * Created on: Jun 3, 2024
  * Author: Bunny (Modified by Grok)
  */
@@ -34,6 +34,17 @@ uint8_t distal_bending_en = 0;
 int64_t M1_zero_pos = 0;
 int64_t M2_zero_pos = 0;
 uint8_t zero_pos_recorded = 0;
+
+// ==================== 新增功能相关变量 ====================
+float target_rotating_angle = 0;
+float target_bending_circle = 0;
+uint8_t move_confirmed = 0;
+uint32_t joystick_stable_time = 0;
+float last_joy_a = 0;
+float last_joy_r = 0;
+
+#define MAX_BENDING_CIRCLE 6.0f     // 对应135°最大弯曲角
+// ========================================================
 
 void xM_init(xMotors *xM)
 {
@@ -78,7 +89,7 @@ void motor_init(void)
     __HAL_TIM_SET_COUNTER(&htim1, enc_default);
     __HAL_TIM_SET_COUNTER(&htim2, enc_default);
 
-    // 上电记录零位
+    // 上电记录当前机械零位
     M1_zero_pos = M1.enc_now_total;
     M2_zero_pos = M2.enc_now_total;
     zero_pos_recorded = 1;
@@ -94,7 +105,7 @@ void motor_init(void)
     M1.rpm_max_Target = Mx_rpm_max;
     M2.rpm_max_Target = Mx_rpm_max;
 
-    M1.mode = 2;   // 位置模式
+    M1.mode = 2;
     M2.mode = 2;
     M1.error = 0;
     M2.error = 0;
@@ -136,18 +147,48 @@ void motor_run(void)
             }
             button_home_time = 0;
 
+            // ==================== 0.3秒确认 + 同步移动逻辑 ====================
             if (joy_en) {
-                M1.mode = 2;   // 位置模式
-                M2.mode = 2;
-                distal_rotating(joy_a);
-                distal_bending(joy_a, joy_r, joy_rMax);
-                distal_status = 1;
+                if (fabs(joy_a - last_joy_a) < 8 && fabs(joy_r - last_joy_r) < 80) {
+                    joystick_stable_time++;
+                } else {
+                    joystick_stable_time = 0;
+                    last_joy_a = joy_a;
+                    last_joy_r = joy_r;
+                    move_confirmed = 0;
+                }
+
+                if (joystick_stable_time >= 300 && !move_confirmed) {
+                    target_rotating_angle = distal_rotating_angle + (joy_a * 0.3f);
+                    target_bending_circle = distal_bending_circle_n * (last_joy_r / (float)joy_rMax);
+
+                    if (target_bending_circle > MAX_BENDING_CIRCLE) target_bending_circle = MAX_BENDING_CIRCLE;
+                    if (target_bending_circle < -MAX_BENDING_CIRCLE) target_bending_circle = -MAX_BENDING_CIRCLE;
+
+                    move_confirmed = 1;
+                    printf1("Target confirmed! Rot=%.1f, Bend=%.2f\r\n", 
+                            target_rotating_angle, target_bending_circle);
+                }
+
+                if (!move_confirmed) {
+                    M1.mode = 2;
+                    M2.mode = 2;
+                    distal_rotating(joy_a);
+                    distal_bending(joy_a, joy_r, joy_rMax);
+                    distal_status = 1;
+                }
+            } 
+            else {
+                joystick_stable_time = 0;
+                move_confirmed = 0;
+
+                if (distal_status) {
+                    distal_status = 0;
+                    distal_rotating_angle = -distal_rotating_angle_now;
+                    distal_bending_circle = distal_bending_circle_now;
+                }
             }
-            else if (distal_status) {
-                distal_status = 0;
-                distal_rotating_angle = -distal_rotating_angle_now;
-                distal_bending_circle = distal_bending_circle_now;
-            }
+            // ============================================================
         }
     }
 }
@@ -195,13 +236,58 @@ void motor_run_position(void)
 {
     float joy_speed = 1.0 - 0.7 * JOY_S / AD_max;
 
-    if (M1.mode >= 3) M1.rpm_max_Target = 0.1 + (0.5 + 0.4) * joy_speed * M1.speed * Mx_rpm_max;
-    if (M1.mode >= 2) M1.enc_Target = (distal_rotating_angle * distal_rotating_b) + (distal_bending_circle * rotating_circle_64);
-    if (M1.mode >= 1) motor_position(&M1, M1.rpm_max_Target);
+    if (move_confirmed) {
+        // ==================== M1/M2 时间同步运动 ====================
+        float m1_target = (target_rotating_angle * distal_rotating_b) + 
+                          (target_bending_circle * rotating_circle_64);
+        float m2_target = target_rotating_angle * distal_rotating_b;
 
-    if (M2.mode >= 3) M2.rpm_max_Target = 0.1 + (0.5 * joy_speed) * Mx_rpm_max;
-    if (M2.mode >= 2) M2.enc_Target = (distal_rotating_angle * distal_rotating_b);
-    if (M2.mode >= 1) motor_position(&M2, M2.rpm_max_Target);
+        float m1_delta = m1_target - M1.enc_now_total;
+        float m2_delta = m2_target - M2.enc_now_total;
+
+        float m1_max_speed = joy_speed * Mx_rpm_max;
+        if (m1_max_speed < 20) m1_max_speed = 20;
+
+        float move_time_sec = fabs(m1_delta) / (m1_max_speed * 16.67f);
+
+        float m2_max_speed = 0;
+        if (move_time_sec > 0.05f) {
+            m2_max_speed = fabs(m2_delta) / move_time_sec / 16.67f;
+        }
+
+        M1.rpm_max_Target = m1_max_speed;
+        M2.rpm_max_Target = m2_max_speed;
+
+        M1.enc_Target = m1_target;
+        M2.enc_Target = m2_target;
+
+        M1.mode = 2;
+        M2.mode = 2;
+
+        if (fabs(M1.enc_now_total - M1.enc_Target) < 40 && 
+            fabs(M2.enc_now_total - M2.enc_Target) < 40) {
+            move_confirmed = 0;
+            printf1("Synchronized move completed.\r\n");
+        }
+    } 
+    else {
+        // 正常位置控制 + 最大弯曲限制
+        if (distal_bending_circle > MAX_BENDING_CIRCLE) distal_bending_circle = MAX_BENDING_CIRCLE;
+        if (distal_bending_circle < -MAX_BENDING_CIRCLE) distal_bending_circle = -MAX_BENDING_CIRCLE;
+
+        if (M1.mode >= 2)
+            M1.enc_Target = (distal_rotating_angle * distal_rotating_b) + 
+                            (distal_bending_circle * rotating_circle_64);
+
+        if (M2.mode >= 2)
+            M2.enc_Target = distal_rotating_angle * distal_rotating_b;
+
+        M1.rpm_max_Target = 0.1 + (0.5 + 0.4) * joy_speed * M1.speed * Mx_rpm_max;
+        M2.rpm_max_Target = 0.1 + (0.5 * joy_speed) * Mx_rpm_max;
+    }
+
+    motor_position(&M1, M1.rpm_max_Target);
+    motor_position(&M2, M2.rpm_max_Target);
 }
 
 void current_errror(void)
@@ -237,14 +323,14 @@ void distal_rotating(float angle)
     float distal_rotating_angle_target;
 
     distal_rotating_angle_target = fmod(distal_rotating_angle, 360);
-    if (distal_rotating_angle_target < 0)
+    if (distal_rotating_angle_target < 0) 
         distal_rotating_angle_target = 360 + distal_rotating_angle_target;
 
     distal_rotating_angle_vangle = 360 - angle - distal_rotating_angle_target;
 
-    if (distal_rotating_angle_vangle < -180)
+    if (distal_rotating_angle_vangle < -180) 
         distal_rotating_angle_vangle += 360;
-    else if (distal_rotating_angle_vangle > 180)
+    else if (distal_rotating_angle_vangle > 180) 
         distal_rotating_angle_vangle -= 360;
 
     rotating_angle_buf = distal_rotating_angle + distal_rotating_angle_vangle;
@@ -257,10 +343,13 @@ void distal_rotating(float angle)
 
 void distal_bending(float angle, float R, uint16_t Rmax)
 {
-    // 位置控制核心：弯曲目标直接由摇杆距离比例映射
-    // 100% 距离 = distal_bending_circle_n（最大弯曲）
-    // 支持全方向减小弯曲
     distal_bending_circle = distal_bending_circle_n * (R / (float)Rmax);
+
+    // 最大弯曲限制（135度保护）
+    if (distal_bending_circle > MAX_BENDING_CIRCLE) 
+        distal_bending_circle = MAX_BENDING_CIRCLE;
+    if (distal_bending_circle < -MAX_BENDING_CIRCLE) 
+        distal_bending_circle = -MAX_BENDING_CIRCLE;
 }
 
 void motor_homeing(void)
